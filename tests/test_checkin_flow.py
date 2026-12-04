@@ -301,13 +301,39 @@ async def test_newapi_turnstile_without_ui_support_fails_cleanly(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_cookie_only_anyrouter_account_gets_migration_error(monkeypatch, capsys):
+async def test_cookie_only_anyrouter_account_uses_cookie_session_path(monkeypatch, capsys):
 	account = AccountConfig(cookies={'session': 'dummy'}, api_user='12345')
+	seen: dict[str, Any] = {}
 
 	async def no_login(*args, **kwargs):
 		raise AssertionError('Cookie-only AnyRouter must not start a NewAPI browser login')
 
+	async def passthrough_prepare_cookies(account_name, provider_config, user_cookies):
+		return dict(user_cookies)
+
+	async def fake_cookie_check_in(acc, account_name, provider_config, all_cookies):
+		seen['cookies'] = all_cookies
+		return True, {'success': True}, {'success': True}
+
 	monkeypatch.setattr(checkin_module, 'login_with_newapi_session', no_login)
+	monkeypatch.setattr(checkin_module, 'prepare_cookies', passthrough_prepare_cookies)
+	monkeypatch.setattr(checkin_module, 'run_newapi_cookie_check_in', fake_cookie_check_in)
+	result = await check_in_account(account, 0, AppConfig.load_from_env())
+	output = capsys.readouterr().out
+
+	assert result == (True, {'success': True}, {'success': True})
+	assert seen['cookies'] == {'session': 'dummy'}
+	assert 'session cookie' in output
+
+
+@pytest.mark.asyncio
+async def test_account_without_cookies_or_credentials_gets_migration_error(monkeypatch, capsys):
+	account = AccountConfig(cookies=None, api_user=None)
+
+	async def unexpected_cookie_check_in(*args, **kwargs):
+		raise AssertionError('Account without cookies must not use the cookie-session path')
+
+	monkeypatch.setattr(checkin_module, 'run_newapi_cookie_check_in', unexpected_cookie_check_in)
 	result = await check_in_account(account, 0, AppConfig.load_from_env())
 	output = capsys.readouterr().out
 
@@ -524,13 +550,21 @@ async def test_explicit_newapi_with_null_sign_in_path_does_not_fall_into_automat
 	async def no_legacy_requests(*args, **kwargs):
 		raise AssertionError('Explicit NewAPI provider must not use legacy automatic requests')
 
+	async def passthrough_prepare_cookies(account_name, provider_config, user_cookies):
+		return dict(user_cookies)
+
+	async def fake_cookie_check_in(acc, account_name, provider_config, all_cookies):
+		return False, {'success': False, 'error': 'cookie session rejected'}, None
+
 	monkeypatch.setattr(checkin_module, 'run_check_in_requests', no_legacy_requests)
+	monkeypatch.setattr(checkin_module, 'prepare_cookies', passthrough_prepare_cookies)
+	monkeypatch.setattr(checkin_module, 'run_newapi_cookie_check_in', fake_cookie_check_in)
 	result = await check_in_account(account, 0, app_config)
 	output = capsys.readouterr().out
 
-	assert result == (False, None, None)
-	assert 'username/email + password' in output
+	assert result[0] is False
 	assert 'strategy=newapi' in output
+	assert 'session cookie' in output
 
 
 @pytest.mark.asyncio

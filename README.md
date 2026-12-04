@@ -129,6 +129,7 @@ AnyRouter 自 2026-11 升级到新版 NewAPI：面板不再使用旧 `session` C
 ## 注意事项
 
 - 新版 AnyRouter 请使用 `username`/`email` + `password`；旧 `session` Cookie 与 `New-Api-User` 已不适用
+- 例外：只给了 `cookies`（含 `session`）和 `api_user` 的账号，会走 cookie 直连（`session` + `New-Api-User` 调 `/api/user/checkin`），不启动浏览器登录；日志出现 `session cookie 直连失败 - HTTP 401` 表示 Cookie 已过期，需改用账号密码或重新登录后更新 cookies
 - AgentRouter、旧版站点或 `anyrouter_legacy` 才需要检查 cookies 和 API User
 - 可以在 Actions 页面查看详细的运行日志；日志不会输出密码、Bearer、Cookie 值、代理地址或 Turnstile token
 - 支持部分账号失败，只要有账号成功签到，整个任务就不会失败

@@ -532,11 +532,21 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 			print(f'[FAILED] {account_name}: NewAPI check-in path is not configured')
 			return False, None, None
 		if not account.has_login_credentials():
+			user_cookies = parse_cookies(account.cookies)
+			if not user_cookies:
+				print(
+					f'[FAILED] {account_name}: AnyRouter 新版需要 username/email + password 登录；'
+					'旧 session cookie 已失效。若目标仍是旧版站点，请设置 provider="anyrouter_legacy"'
+				)
+				return False, None, None
 			print(
-				f'[FAILED] {account_name}: AnyRouter 新版需要 username/email + password 登录；'
-				'旧 session cookie 已失效。若目标仍是旧版站点，请设置 provider="anyrouter_legacy"'
+				f'[INFO] {account_name}: 未配置账号密码，改用 session cookie + '
+				f'{provider_config.api_user_key} 直连 NewAPI 签到'
 			)
-			return False, None, None
+			cookie_jar = await prepare_cookies(account_name, provider_config, user_cookies)
+			if not cookie_jar:
+				return False, None, None
+			return await run_newapi_cookie_check_in(account, account_name, provider_config, cookie_jar)
 		login_identifier = account.login_identifier()
 		assert login_identifier is not None and account.password is not None
 		session = await login_with_newapi_session(
@@ -1045,6 +1055,103 @@ async def run_ui_checkin_fallback(
 		)
 	finally:
 		collector.detach(session.page)
+
+
+def _response_payload(response: Any) -> object | None:
+	"""安全读取响应 JSON；非 JSON（WAF HTML 等）返回 None。"""
+	try:
+		return response.json()
+	except Exception:  # noqa: BLE001 - 非 JSON 响应由上层按状态码处理
+		return None
+
+
+def _cookie_check_in_sync(
+	account: AccountConfig,
+	account_name: str,
+	provider_config,
+	all_cookies: dict,
+) -> tuple[bool, dict | None, dict | None]:
+	"""session cookie + New-Api-User 直连新版 NewAPI（无账号密码时的备用路径）。"""
+	user_info_before: dict | None = None
+	user_info_after: dict | None = None
+	client_kwargs: dict = {'http2': True, 'timeout': 30.0}
+	proxy_url = get_proxy_server(use_proxy=provider_config.use_proxy)
+	if proxy_url:
+		client_kwargs['proxy'] = proxy_url
+	elif provider_config.use_proxy:
+		print(f'[WARN] {account_name}: Provider requires proxy but CHECKIN_PROXY_URL is not set')
+
+	try:
+		with httpx.Client(**client_kwargs) as client:
+			client.cookies.update(all_cookies)
+			headers = get_browser_headers(domain=provider_config.domain)
+			headers['X-Requested-With'] = 'XMLHttpRequest'
+			api_user = account.api_user
+			if api_user:
+				headers[provider_config.api_user_key] = api_user
+			else:
+				print(
+					f'[WARN] {account_name}: api_user 缺失，NewAPI 的 session 鉴权需要 '
+					f'{provider_config.api_user_key} 头，可能返回 401'
+				)
+
+			user_info_url = f'{provider_config.domain}{provider_config.user_info_path}'
+			user_info_before = get_user_info(client, headers, user_info_url, provider_config.quota_per_unit)
+			if user_info_before and user_info_before.get('success'):
+				print(user_info_before['display'])
+			else:
+				error = (user_info_before or {}).get('error', 'Unknown error')
+				print(f'[FAILED] {account_name}: session cookie 直连失败 - {error}')
+				print(
+					f'[HINT] {account_name}: 401 通常表示 session cookie 已过期或 API User 不匹配；'
+					'请改用 username/email + password，或重新登录后更新 cookies'
+				)
+				return False, user_info_before, None
+
+			checkin_url = f'{provider_config.domain}{provider_config.checkin_path}'
+			status_response = client.get(checkin_url, headers=headers, timeout=30)
+			status = parse_checkin_status(_response_payload(status_response))
+			if status.checked_in_today is True:
+				print(f'[SUCCESS] {account_name}: Already checked in today (cookie session)')
+				user_info_after = get_user_info(client, headers, user_info_url, provider_config.quota_per_unit)
+				return True, user_info_before, user_info_after
+
+			response = client.post(checkin_url, headers=headers, timeout=30)
+			outcome = classify_checkin_response(response.status_code, _response_payload(response))
+			if outcome.success:
+				if outcome.already_checked_in:
+					print(f'[SUCCESS] {account_name}: Already checked in today (cookie session)')
+				else:
+					print(
+						f'[SUCCESS] {account_name}: Check-in successful '
+						f'(quota_awarded={int(outcome.quota_awarded)}, checkin_date={outcome.checkin_date})'
+					)
+				user_info_after = get_user_info(client, headers, user_info_url, provider_config.quota_per_unit)
+				return True, user_info_before, user_info_after
+
+			if outcome.turnstile_required:
+				print(
+					f'[FAILED] {account_name}: 站点要求 Turnstile 人机验证，cookie 直连无法完成；'
+					'请配置 username/email + password 走浏览器登录'
+				)
+			else:
+				print(f'[FAILED] {account_name}: Check-in failed - {safe_error_text(outcome.error)}')
+			user_info_after = get_user_info(client, headers, user_info_url, provider_config.quota_per_unit)
+			return False, user_info_before, user_info_after
+
+	except Exception as e:
+		print(f'[FAILED] {account_name}: Error during cookie-session check-in - {safe_error_text(e)}')
+		return False, user_info_before, user_info_after
+
+
+async def run_newapi_cookie_check_in(
+	account: AccountConfig,
+	account_name: str,
+	provider_config,
+	all_cookies: dict,
+) -> tuple[bool, dict | None, dict | None]:
+	"""在线程中执行同步 httpx 流程，避免阻塞事件循环。"""
+	return await asyncio.to_thread(_cookie_check_in_sync, account, account_name, provider_config, all_cookies)
 
 
 async def run_newapi_check_in(
