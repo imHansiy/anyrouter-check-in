@@ -124,9 +124,10 @@ def test_cookie_session_expired_reports_hint(monkeypatch, capsys):
 
 	assert success is False
 	assert after is None
-	assert [method for method, _, _ in clients[0].calls] == ['GET']
+	assert [method for method, _, _ in clients[0].calls] == ['GET', 'GET']
 	out = capsys.readouterr().out
 	assert 'session cookie 直连失败' in out
+	assert '对照探测（不带 new-api-user 头）HTTP 401' in out
 	assert 'session cookie 已过期' in out
 
 

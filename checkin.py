@@ -1102,6 +1102,20 @@ def _cookie_check_in_sync(
 			else:
 				error = (user_info_before or {}).get('error', 'Unknown error')
 				print(f'[FAILED] {account_name}: session cookie 直连失败 - {error}')
+				if api_user:
+					probe_headers = {
+						key: value
+						for key, value in headers.items()
+						if key.lower() != provider_config.api_user_key.lower()
+					}
+					try:
+						probe = client.get(user_info_url, headers=probe_headers, timeout=30)
+						print(
+							f'[INFO] {account_name}: 对照探测（不带 {provider_config.api_user_key} 头）'
+							f'HTTP {probe.status_code}'
+						)
+					except Exception as probe_error:  # noqa: BLE001 - 诊断请求失败不影响结论
+						print(f'[INFO] {account_name}: 对照探测失败 - {safe_error_text(probe_error)}')
 				print(
 					f'[HINT] {account_name}: 401 通常表示 session cookie 已过期或 API User 不匹配；'
 					'请改用 username/email + password，或重新登录后更新 cookies'
