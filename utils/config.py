@@ -372,6 +372,7 @@ class AccountConfig:
 	username: str | None = None
 	github_session: str | None = None
 	linuxdo_session: str | None = None
+	access_token: str | None = None
 
 	@classmethod
 	def from_dict(cls, data: dict, index: int) -> 'AccountConfig':
@@ -402,6 +403,7 @@ class AccountConfig:
 			password=data.get('password'),
 			github_session=github_session,
 			linuxdo_session=linuxdo_session,
+			access_token=data.get('access_token'),
 		)
 
 	def has_oauth_session(self) -> bool:

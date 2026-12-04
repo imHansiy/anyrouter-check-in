@@ -129,7 +129,10 @@ AnyRouter 自 2026-11 升级到新版 NewAPI：面板不再使用旧 `session` C
 ## 注意事项
 
 - 新版 AnyRouter 请使用 `username`/`email` + `password`；旧 `session` Cookie 与 `New-Api-User` 已不适用
-- 例外：只给了 `cookies`（含 `session`）和 `api_user` 的账号，会走 cookie 直连（`session` + `New-Api-User` 调 `/api/user/checkin`），不启动浏览器登录；日志出现 `session cookie 直连失败 - HTTP 401` 表示 Cookie 已过期，需改用账号密码或重新登录后更新 cookies
+- 免密直连（不启动浏览器登录）有两种凭据，任一即可：
+  - `access_token`：面板创建的**个人访问令牌**（`nap_` 前缀，scope 勾 `profile:read` + `wallet:read` + `wallet:write`，有效期可设永不过期）。令牌不轮换，最适合定时任务
+  - `cookies.new_api_refresh`：新版 NewAPI 的 HttpOnly refresh cookie。每次刷新都会轮换，一次使用后旧值即失效，因此只适合手动跑一次
+- 新版面板已废弃 `session` cookie 与 `New-Api-User` 头（[upstream docs](https://github.com/QuantumNous/new-api/blob/main/docs/authentication.md)），旧 `session` Cookie 账号会直接提示缺少凭据
 - AgentRouter、旧版站点或 `anyrouter_legacy` 才需要检查 cookies 和 API User
 - 可以在 Actions 页面查看详细的运行日志；日志不会输出密码、Bearer、Cookie 值、代理地址或 Turnstile token
 - 支持部分账号失败，只要有账号成功签到，整个任务就不会失败

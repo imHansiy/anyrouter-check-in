@@ -533,20 +533,30 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 			return False, None, None
 		if not account.has_login_credentials():
 			user_cookies = parse_cookies(account.cookies)
-			if not user_cookies:
+			if not user_cookies and not account.access_token:
 				print(
 					f'[FAILED] {account_name}: AnyRouter 新版需要 username/email + password 登录；'
 					'旧 session cookie 已失效。若目标仍是旧版站点，请设置 provider="anyrouter_legacy"'
 				)
 				return False, None, None
-			print(
-				f'[INFO] {account_name}: 未配置账号密码，改用 session cookie + '
-				f'{provider_config.api_user_key} 直连 NewAPI 签到'
-			)
-			cookie_jar = await prepare_cookies(account_name, provider_config, user_cookies)
-			if not cookie_jar:
+			if account.access_token:
+				print(f'[INFO] {account_name}: 使用配置的 access_token（PAT/短期 token）直连 NewAPI 签到')
+			elif not any('refresh' in str(name).lower() for name in (user_cookies or {})):
+				print(
+					f'[FAILED] {account_name}: 既没有账号密码，也没有 access_token（PAT）或 '
+					'refresh cookie（new_api_refresh）；新版 AnyRouter 不再接受 session cookie'
+				)
+				print(
+					f'[HINT] {account_name}: 请在面板创建个人访问令牌（scope 需含 profile:read / '
+					'wallet:read / wallet:write）后填到 access_token，或改用 username/email + password'
+				)
 				return False, None, None
-			return await run_newapi_cookie_check_in(account, account_name, provider_config, cookie_jar)
+			else:
+				print(f'[INFO] {account_name}: 未配置账号密码，改用 refresh cookie 换短期 Bearer 后直连签到')
+			cookie_jar = await prepare_cookies(account_name, provider_config, user_cookies)
+			if cookie_jar is None:
+				return False, None, None
+			return await run_newapi_direct_check_in(account, account_name, provider_config, cookie_jar)
 		login_identifier = account.login_identifier()
 		assert login_identifier is not None and account.password is not None
 		session = await login_with_newapi_session(
@@ -1065,13 +1075,34 @@ def _response_payload(response: Any) -> object | None:
 		return None
 
 
-def _cookie_check_in_sync(
+def _has_refresh_cookie(cookies: dict) -> bool:
+	"""新版 NewAPI 的 refresh cookie（new_api_refresh）是否在本次 cookie jar 中。"""
+	return any('refresh' in str(name).lower() for name in cookies)
+
+
+def _refresh_access_token(client, provider_config, account_name: str, cookies: dict) -> str | None:
+	"""用 HttpOnly refresh cookie 轮换短期 Bearer（新版 NewAPI 的 /api/user/auth/refresh）。"""
+	if not provider_config.refresh_path:
+		return None
+	if not _has_refresh_cookie(cookies):
+		return None
+	domain = str(provider_config.domain).rstrip('/')
+	headers = build_refresh_headers(origin=domain, referer=f'{domain}/')
+	response = client.post(f'{domain}{provider_config.refresh_path}', headers=headers, timeout=30)
+	bundle = parse_auth_bundle(_response_payload(response))
+	if bundle is None:
+		print(f'[WARN] {account_name}: refresh cookie 未能换到新 token (HTTP {response.status_code})')
+		return None
+	return bundle.access_token
+
+
+def _direct_check_in_sync(
 	account: AccountConfig,
 	account_name: str,
 	provider_config,
 	all_cookies: dict,
 ) -> tuple[bool, dict | None, dict | None]:
-	"""session cookie + New-Api-User 直连新版 NewAPI（无账号密码时的备用路径）。"""
+	"""无账号密码时直连新版 NewAPI：PAT/短期 token 或 refresh cookie → /api/user/checkin。"""
 	user_info_before: dict | None = None
 	user_info_after: dict | None = None
 	client_kwargs: dict = {'http2': True, 'timeout': 30.0}
@@ -1084,49 +1115,56 @@ def _cookie_check_in_sync(
 	try:
 		with httpx.Client(**client_kwargs) as client:
 			client.cookies.update(all_cookies)
-			headers = get_browser_headers(domain=provider_config.domain)
-			headers['X-Requested-With'] = 'XMLHttpRequest'
-			api_user = account.api_user
-			if api_user:
-				headers[provider_config.api_user_key] = api_user
-			else:
+			configured_token = account.access_token.strip() if isinstance(account.access_token, str) else ''
+			refresh_available = _has_refresh_cookie(all_cookies)
+			token = configured_token or None
+
+			if not token and refresh_available:
+				print(f'[INFO] {account_name}: 用 refresh cookie 轮换短期 Bearer')
+				token = _refresh_access_token(client, provider_config, account_name, all_cookies)
+				if not token:
+					print(
+						f'[FAILED] {account_name}: refresh cookie 已失效，请重新登录后更新 cookies，'
+						'或改用面板创建的个人访问令牌（PAT）'
+					)
+					return False, None, None
+			if not token:
 				print(
-					f'[WARN] {account_name}: api_user 缺失，NewAPI 的 session 鉴权需要 '
-					f'{provider_config.api_user_key} 头，可能返回 401'
+					f'[FAILED] {account_name}: 未配置 access_token（PAT）也没有有效 refresh cookie；'
+					'新版 AnyRouter 不再接受 session cookie'
 				)
+				return False, None, None
+
+			print(f'[AUTH] {account_name}: Using auth method -> Bearer token (direct API)')
+			headers = get_browser_headers(domain=provider_config.domain)
+			headers['Authorization'] = f'Bearer {token}'
+			if account.api_user:
+				headers[provider_config.api_user_key] = account.api_user
 
 			user_info_url = f'{provider_config.domain}{provider_config.user_info_path}'
 			user_info_before = get_user_info(client, headers, user_info_url, provider_config.quota_per_unit)
-			if user_info_before and user_info_before.get('success'):
-				print(user_info_before['display'])
-			else:
+			if not (user_info_before and user_info_before.get('success')) and configured_token and refresh_available:
+				# 配置里的短期 token 已过期：用 refresh cookie 换一次新 token 后重试。
+				token = _refresh_access_token(client, provider_config, account_name, all_cookies)
+				if token:
+					headers['Authorization'] = f'Bearer {token}'
+					user_info_before = get_user_info(client, headers, user_info_url, provider_config.quota_per_unit)
+
+			if not (user_info_before and user_info_before.get('success')):
 				error = (user_info_before or {}).get('error', 'Unknown error')
-				print(f'[FAILED] {account_name}: session cookie 直连失败 - {error}')
-				if api_user:
-					probe_headers = {
-						key: value
-						for key, value in headers.items()
-						if key.lower() != provider_config.api_user_key.lower()
-					}
-					try:
-						probe = client.get(user_info_url, headers=probe_headers, timeout=30)
-						print(
-							f'[INFO] {account_name}: 对照探测（不带 {provider_config.api_user_key} 头）'
-							f'HTTP {probe.status_code}'
-						)
-					except Exception as probe_error:  # noqa: BLE001 - 诊断请求失败不影响结论
-						print(f'[INFO] {account_name}: 对照探测失败 - {safe_error_text(probe_error)}')
+				print(f'[FAILED] {account_name}: token 直连失败 - {error}')
 				print(
-					f'[HINT] {account_name}: 401 通常表示 session cookie 已过期或 API User 不匹配；'
-					'请改用 username/email + password，或重新登录后更新 cookies'
+					f'[HINT] {account_name}: 请确认令牌 scope 含 profile:read / wallet:read / wallet:write，'
+					'或重新登录后更新 refresh cookie'
 				)
 				return False, user_info_before, None
+			print(user_info_before['display'])
 
 			checkin_url = f'{provider_config.domain}{provider_config.checkin_path}'
 			status_response = client.get(checkin_url, headers=headers, timeout=30)
 			status = parse_checkin_status(_response_payload(status_response))
 			if status.checked_in_today is True:
-				print(f'[SUCCESS] {account_name}: Already checked in today (cookie session)')
+				print(f'[SUCCESS] {account_name}: Already checked in today (direct API)')
 				user_info_after = get_user_info(client, headers, user_info_url, provider_config.quota_per_unit)
 				return True, user_info_before, user_info_after
 
@@ -1134,7 +1172,7 @@ def _cookie_check_in_sync(
 			outcome = classify_checkin_response(response.status_code, _response_payload(response))
 			if outcome.success:
 				if outcome.already_checked_in:
-					print(f'[SUCCESS] {account_name}: Already checked in today (cookie session)')
+					print(f'[SUCCESS] {account_name}: Already checked in today (direct API)')
 				else:
 					print(
 						f'[SUCCESS] {account_name}: Check-in successful '
@@ -1145,7 +1183,7 @@ def _cookie_check_in_sync(
 
 			if outcome.turnstile_required:
 				print(
-					f'[FAILED] {account_name}: 站点要求 Turnstile 人机验证，cookie 直连无法完成；'
+					f'[FAILED] {account_name}: 站点要求 Turnstile 人机验证，令牌直连无法完成；'
 					'请配置 username/email + password 走浏览器登录'
 				)
 			else:
@@ -1154,18 +1192,18 @@ def _cookie_check_in_sync(
 			return False, user_info_before, user_info_after
 
 	except Exception as e:
-		print(f'[FAILED] {account_name}: Error during cookie-session check-in - {safe_error_text(e)}')
+		print(f'[FAILED] {account_name}: Error during token/cookie check-in - {safe_error_text(e)}')
 		return False, user_info_before, user_info_after
 
 
-async def run_newapi_cookie_check_in(
+async def run_newapi_direct_check_in(
 	account: AccountConfig,
 	account_name: str,
 	provider_config,
 	all_cookies: dict,
 ) -> tuple[bool, dict | None, dict | None]:
 	"""在线程中执行同步 httpx 流程，避免阻塞事件循环。"""
-	return await asyncio.to_thread(_cookie_check_in_sync, account, account_name, provider_config, all_cookies)
+	return await asyncio.to_thread(_direct_check_in_sync, account, account_name, provider_config, all_cookies)
 
 
 async def run_newapi_check_in(
