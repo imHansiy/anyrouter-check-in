@@ -423,64 +423,99 @@ class AccountConfig:
 		return self.name if self.name else f'Account {index + 1}'
 
 
+def _parse_account_source(label: str, raw: str, offset: int) -> list[AccountConfig] | None:
+	"""解析单个环境变量里的账号数组，索引从 offset 起算用于日志与默认名。"""
+	try:
+		accounts_data = json.loads(raw)
+	except json.JSONDecodeError as e:
+		print(f'ERROR: {label} JSON 解析失败: {safe_error_text(e)}')
+		print('HINT: 常见原因 - 末尾多余逗号、使用了单引号、包含注释、或换行格式问题')
+		return None
+
+	if not isinstance(accounts_data, list):
+		print(f'ERROR: {label} must use array format [{{}}]')
+		return None
+
+	accounts = []
+	for i, account_dict in enumerate(accounts_data):
+		index = offset + i
+		if not isinstance(account_dict, dict):
+			print(f'ERROR: Account {index + 1} configuration format is incorrect')
+			return None
+
+		login_identifier = account_dict.get('username') or account_dict.get('email')
+		has_login = bool(login_identifier and account_dict.get('password'))
+		has_token = bool(account_dict.get('access_token'))
+		has_oauth = bool(
+			account_dict.get('github_session')
+			or account_dict.get('linuxdo_session')
+			or (
+				isinstance(account_dict.get('cookies'), dict)
+				and (
+					account_dict['cookies'].get('user_session')
+					or account_dict['cookies'].get('github_session')
+					or account_dict['cookies'].get('_forum_session')
+					or account_dict['cookies'].get('linuxdo_session')
+				)
+			)
+		)
+		if 'api_user' not in account_dict and not has_login and not has_oauth and not has_token:
+			print(
+				f'ERROR: Account {index + 1} missing required field (api_user) - '
+				'only account/password, OAuth login or access_token can omit it'
+			)
+			return None
+
+		has_cookies = bool('cookies' in account_dict and account_dict['cookies'])
+		if not has_cookies and not has_login and not has_oauth and not has_token:
+			print(
+				f'ERROR: Account {index + 1} must have either cookies or account/password '
+				'(or an oauth session / access_token)'
+			)
+			return None
+
+		if 'name' in account_dict and not account_dict['name']:
+			print(f'ERROR: Account {index + 1} name field cannot be empty')
+			return None
+
+		accounts.append(AccountConfig.from_dict(account_dict, index))
+
+	return accounts
+
+
 def load_accounts_config() -> list[AccountConfig] | None:
-	"""从环境变量加载账号配置"""
-	accounts_str = os.getenv('ANYROUTER_ACCOUNTS')
-	if not accounts_str:
+	"""加载账号配置。
+
+	``ANYROUTER_ACCOUNTS`` 是主配置；``ANYROUTER_TOKEN_ACCOUNTS`` 可选，用于单独存放
+	免密的令牌账号（PAT / refresh cookie），这样新增令牌账号时不必改动主配置。
+	两组按名称去重，同名时以后者为准。
+	"""
+	primary = os.getenv('ANYROUTER_ACCOUNTS')
+	tokens = os.getenv('ANYROUTER_TOKEN_ACCOUNTS')
+	if not primary and not tokens:
 		print('ERROR: ANYROUTER_ACCOUNTS environment variable not found')
 		return None
 
 	try:
-		accounts_data = json.loads(accounts_str)
-	except json.JSONDecodeError as e:
-		print(f'ERROR: ANYROUTER_ACCOUNTS JSON 解析失败: {safe_error_text(e)}')
-		print('HINT: 常见原因 - 末尾多余逗号、使用了单引号、包含注释、或换行格式问题')
-		return None
+		accounts: list[AccountConfig] = []
+		for label, raw in (('ANYROUTER_ACCOUNTS', primary), ('ANYROUTER_TOKEN_ACCOUNTS', tokens)):
+			if not raw:
+				continue
+			parsed = _parse_account_source(label, raw, len(accounts))
+			if parsed is None:
+				return None
+			for account in parsed:
+				key = (account.name or '').strip().lower()
+				if key:
+					overridden = [existing for existing in accounts if (existing.name or '').strip().lower() == key]
+					if overridden:
+						print(f'[WARN] 账号 "{account.name}" 在 {label} 中重复定义，以该来源为准')
+						accounts = [e for e in accounts if (e.name or '').strip().lower() != key]
+				accounts.append(account)
 
-	try:
-		if not isinstance(accounts_data, list):
-			print('ERROR: Account configuration must use array format [{}]')
+		if not accounts:
+			print('ERROR: No accounts configured')
 			return None
-
-		accounts = []
-		for i, account_dict in enumerate(accounts_data):
-			if not isinstance(account_dict, dict):
-				print(f'ERROR: Account {i + 1} configuration format is incorrect')
-				return None
-
-			login_identifier = account_dict.get('username') or account_dict.get('email')
-			has_login = bool(login_identifier and account_dict.get('password'))
-			has_oauth = bool(
-				account_dict.get('github_session')
-				or account_dict.get('linuxdo_session')
-				or (
-					isinstance(account_dict.get('cookies'), dict)
-					and (
-						account_dict['cookies'].get('user_session')
-						or account_dict['cookies'].get('github_session')
-						or account_dict['cookies'].get('_forum_session')
-						or account_dict['cookies'].get('linuxdo_session')
-					)
-				)
-			)
-			if 'api_user' not in account_dict and not has_login and not has_oauth:
-				print(
-					f'ERROR: Account {i + 1} missing required field (api_user) - '
-					'only account/password or OAuth login can omit it'
-				)
-				return None
-
-			has_cookies = bool('cookies' in account_dict and account_dict['cookies'])
-			if not has_cookies and not has_login and not has_oauth:
-				print(f'ERROR: Account {i + 1} must have either cookies or account/password (or an oauth session)')
-				return None
-
-			if 'name' in account_dict and not account_dict['name']:
-				print(f'ERROR: Account {i + 1} name field cannot be empty')
-				return None
-
-			accounts.append(AccountConfig.from_dict(account_dict, i))
-
 		return accounts
 	except Exception as e:
 		print(f'ERROR: Account configuration format is incorrect: {safe_error_text(e)}')

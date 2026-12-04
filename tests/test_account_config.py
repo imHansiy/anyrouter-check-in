@@ -86,3 +86,47 @@ def test_account_without_cookies_or_password_is_rejected(monkeypatch, capsys):
 
 	assert load_accounts_config() is None
 	assert 'must have either cookies or account/password' in capsys.readouterr().out
+
+
+def test_token_accounts_source_is_merged(monkeypatch):
+	import json
+
+	from utils.config import load_accounts_config
+
+	monkeypatch.setenv('ANYROUTER_ACCOUNTS', json.dumps([{'name': 'main', 'username': 'u', 'password': 'p'}]))
+	monkeypatch.setenv(
+		'ANYROUTER_TOKEN_ACCOUNTS',
+		json.dumps([{'name': 'token_acc', 'access_token': 'nap_test', 'api_user': '131857'}]),
+	)
+	accounts = load_accounts_config()
+	assert accounts is not None
+	assert [a.name for a in accounts] == ['main', 'token_acc']
+	assert accounts[1].access_token == 'nap_test'
+
+
+def test_token_accounts_source_only(monkeypatch):
+	import json
+
+	from utils.config import load_accounts_config
+
+	monkeypatch.delenv('ANYROUTER_ACCOUNTS', raising=False)
+	monkeypatch.setenv('ANYROUTER_TOKEN_ACCOUNTS', json.dumps([{'name': 'token_acc', 'access_token': 'nap_test'}]))
+	accounts = load_accounts_config()
+	assert accounts is not None
+	assert len(accounts) == 1
+	assert accounts[0].name == 'token_acc'
+
+
+def test_token_accounts_source_overrides_same_name(monkeypatch):
+	import json
+
+	from utils.config import load_accounts_config
+
+	monkeypatch.setenv(
+		'ANYROUTER_ACCOUNTS', json.dumps([{'name': 'dup', 'cookies': {'session': 'x'}, 'api_user': '1'}])
+	)
+	monkeypatch.setenv('ANYROUTER_TOKEN_ACCOUNTS', json.dumps([{'name': 'dup', 'access_token': 'nap_test'}]))
+	accounts = load_accounts_config()
+	assert accounts is not None
+	assert len(accounts) == 1
+	assert accounts[0].access_token == 'nap_test'
